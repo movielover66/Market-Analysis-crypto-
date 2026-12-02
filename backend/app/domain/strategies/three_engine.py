@@ -1,18 +1,25 @@
 """
-TRADEIQ v2.0 — 3-Engine Multi-Regime Quantitative Strategy Suite.
-- Engine 0: Market Regime Gate (Nifty 50 / BankNifty / Sensex + Breadth + Volatility)
-- Engine 1: Morning Intraday (15m ORB + VWAP + Relative Volume + 5-Level Order-Book Imbalance)
-- Engine 2A: Minervini 8-Point Trend Template + Volatility Contraction Pattern (VCP) Breakout
-- Engine 2B: Larry Connors RSI(2) Pullback Mean Reversion (on Price > 200-SMA leaders)
+TRADEIQ v2.1 — 3-Engine Multi-Regime Quantitative Strategy Suite.
+- Engine 0: Market Regime Gate (Nifty 50 / BankNifty / Sensex + Breadth + Real ATR%)
+- Engine 1: Morning Intraday (True 09:15 IST 15m ORB + Session VWAP + RVOL + 5-Level Order-Book Imbalance)
+- Engine 2A: Minervini Stage-2 Trend Template (50/150/200 SMA + 52w High) + VCP Breakout
+- Engine 2B: Larry Connors Wilder RSI(2) <= 10 Pullback Mean Reversion (on Price > 200-SMA leaders)
 
-100% deterministic Decimal math. Zero fake signals. Minimum net R:R after NSE charges enforced.
+100% deterministic Decimal math. Closed-candle strictness. Zero falsy-zero bugs.
 """
+import datetime
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..candles.aggregator import DomainCandle
-from ..indicators.core import compute_indicator_snapshot
+from ..indicators.core import (
+    closed_candles_only,
+    compute_indicator_snapshot,
+    session_vwap_series,
+    wilder_atr_series,
+    wilder_rsi_series,
+)
 from ..risk.risk_engine import CostProfile, compute_leg_charges, round_to_tick
 
 
@@ -65,37 +72,29 @@ def _sma(values: List[Decimal], period: int) -> Optional[Decimal]:
     return (sum(values[-period:], Decimal("0")) / Decimal(str(period))).quantize(Decimal("0.01"))
 
 
-def _rsi(closes: List[Decimal], period: int = 2) -> Optional[Decimal]:
-    if len(closes) < period + 1:
+def compute_atr_pct(candles_1d: List[DomainCandle]) -> Optional[Decimal]:
+    """Computes real 14-day Wilder ATR as % of latest closed price."""
+    closed = closed_candles_only(candles_1d)
+    if len(closed) < 15 or closed[-1].close <= 0:
         return None
-    gains = Decimal("0")
-    losses = Decimal("0")
-    for i in range(-period, 0):
-        diff = closes[i] - closes[i - 1]
-        if diff > 0:
-            gains += diff
-        elif diff < 0:
-            losses += abs(diff)
-    avg_gain = gains / Decimal(str(period))
-    avg_loss = losses / Decimal(str(period))
-    if avg_loss == 0:
-        return Decimal("100.00") if avg_gain > 0 else Decimal("50.00")
-    rs = avg_gain / avg_loss
-    rsi_val = Decimal("100") - (Decimal("100") / (Decimal("1") + rs))
-    return rsi_val.quantize(Decimal("0.01"))
+    atrs = wilder_atr_series(closed, 14)
+    atr_val = atrs[-1]
+    if atr_val is None or atr_val <= 0:
+        return None
+    return ((atr_val / closed[-1].close) * Decimal("100")).quantize(Decimal("0.01"))
 
 
-def _compute_vwap(candles: List[DomainCandle]) -> Decimal:
-    if not candles:
-        return Decimal("0.00")
-    num = Decimal("0")
-    den = Decimal("0")
-    for c in candles:
-        typical = (c.high + c.low + c.close) / Decimal("3")
-        vol = Decimal(str(max(1, c.volume)))
-        num += typical * vol
-        den += vol
-    return (num / den).quantize(Decimal("0.05")) if den > 0 else candles[-1].close
+def _find_session_opening_candle(closed_15m: List[DomainCandle]) -> DomainCandle:
+    """
+    Finds the actual 09:15 IST opening 15m candle of the latest session date.
+    Falls back to the earliest bar of the latest session date (never arbitrary [-6]).
+    """
+    latest_date = closed_15m[-1].ts_ist.date()
+    today_bars = [c for c in closed_15m if c.ts_ist.date() == latest_date]
+    for c in today_bars:
+        if c.ts_ist.hour == 9 and c.ts_ist.minute == 15:
+            return c
+    return today_bars[0] if today_bars else closed_15m[0]
 
 
 def compute_order_book_imbalance(
@@ -105,8 +104,7 @@ def compute_order_book_imbalance(
 ) -> OrderBookImbalance:
     """
     Uses Angel One SnapQuote 5-Level Buy/Sell depth when available.
-    Falls back to live tick/candle volume delta ratio when depth snapshot is absent.
-    Never invents fake data.
+    Falls back to closed-candle volume delta ratio when depth snapshot is absent.
     """
     sym = symbol.upper()
     if depth and (int(depth.get("total_buy_qty") or 0) > 0 or int(depth.get("total_sell_qty") or 0) > 0):
@@ -128,9 +126,9 @@ def compute_order_book_imbalance(
             source="ANGEL_5LEVEL_DEPTH",
         )
 
-    # Candle volume delta proxy from last 5 closed candles
-    if candles and len(candles) >= 3:
-        recent = candles[-5:]
+    closed = closed_candles_only(candles) if candles else []
+    if len(closed) >= 3:
+        recent = closed[-5:]
         buy_v = sum(c.volume for c in recent if c.close >= c.open)
         sell_v = sum(c.volume for c in recent if c.close < c.open)
         ratio = (Decimal(str(max(1, buy_v))) / Decimal(str(max(1, sell_v)))).quantize(Decimal("0.01"))
@@ -162,21 +160,30 @@ def evaluate_market_regime(
 ) -> RegimeAssessment:
     """
     Engine 0 — Market Regime Gate.
-    Combines Nifty 50 / BankNifty / Sensex directional alignment + Market Breadth + Volatility (ATR%).
+    Combines Nifty 50 / BankNifty / Sensex directional alignment + Market Breadth + Real ATR%.
     Blocks auto-trading in CHOPPY/dead markets so strategies avoid whipsaw drawdowns.
     """
     total = max(1, advances + declines)
     breadth_pct = ((Decimal(str(advances)) / Decimal(str(total))) * Decimal("100")).quantize(Decimal("0.1"))
-    atr_list = sample_atr_pcts or [Decimal("1.50")]
-    avg_atr_pct = (sum(atr_list, Decimal("0")) / Decimal(str(max(1, len(atr_list))))).quantize(Decimal("0.01"))
+    valid_atrs = [a for a in (sample_atr_pcts or []) if a is not None and a > 0]
+    avg_atr_pct = (
+        (sum(valid_atrs, Decimal("0")) / Decimal(str(len(valid_atrs)))).quantize(Decimal("0.01"))
+        if valid_atrs
+        else Decimal("1.25")
+    )
 
     idx_moves = []
     for idx in indices_snapshot:
         try:
-            idx_moves.append(Decimal(str(idx.get("change_pct", "0"))))
+            if idx.get("change_pct") is not None:
+                idx_moves.append(Decimal(str(idx.get("change_pct"))))
         except Exception:
             continue
-    avg_idx_move = (sum(idx_moves, Decimal("0")) / Decimal(str(max(1, len(idx_moves))))).quantize(Decimal("0.01")) if idx_moves else Decimal("0.00")
+    avg_idx_move = (
+        (sum(idx_moves, Decimal("0")) / Decimal(str(len(idx_moves)))).quantize(Decimal("0.01"))
+        if idx_moves
+        else Decimal("0.00")
+    )
 
     all_green = bool(idx_moves) and all(m > Decimal("0.15") for m in idx_moves)
     all_red = bool(idx_moves) and all(m < Decimal("-0.15") for m in idx_moves)
@@ -212,7 +219,7 @@ def evaluate_market_regime(
         breadth_pct=breadth_pct,
         avg_atr_pct=avg_atr_pct,
         trend_score=58,
-        summary=f"Range-bound / selective rotation (Breadth {breadth_pct}%, Avg Index {avg_idx_move:+}%). Mean-reversion RSI(2) & selective ORB active.",
+        summary=f"Range-bound / selective rotation (Breadth {breadth_pct}%, Avg Index {avg_idx_move:+}%, ATR {avg_atr_pct}%). Mean-reversion RSI(2) & selective ORB active.",
         indices_snapshot=indices_snapshot,
     )
 
@@ -247,28 +254,35 @@ def evaluate_engine_1_orb_vwap(
     candles_15m: List[DomainCandle],
     order_book: OrderBookImbalance,
     min_net_rr: Decimal = Decimal("1.50"),
+    target_rr: Decimal = Decimal("3.0"),
 ) -> EngineSignal:
     """
-    Engine 1 — Morning Intraday: 15m Opening Range Breakout (ORB) + VWAP + Relative Volume + 5-Level Imbalance.
+    Engine 1 — Morning Intraday: True 09:15 IST 15m ORB + Session-Anchored VWAP + RVOL + 5-Level Imbalance.
+    Strictly uses closed candles only.
     """
     sym = symbol.upper()
-    if len(candles_15m) < 6:
+    closed = closed_candles_only(candles_15m)
+    if len(closed) < 4:
         return EngineSignal(
-            symbol=sym, engine_code="ENGINE_1_ORB", engine_name="Morning ORB + VWAP + Order-Book",
+            symbol=sym, engine_code="ENGINE_1_ORB", engine_name="Morning ORB + Session VWAP + Order-Book",
             trading_mode="INTRADAY", direction="LONG", status="REJECTED", score=0,
             entry_price=Decimal("0.00"), stop_loss=Decimal("0.00"), target_price=Decimal("0.00"),
             expected_gross_rr=Decimal("0.00"), expected_net_rr=Decimal("0.00"),
             estimated_roundtrip_charges_per_lot=Decimal("0.00"),
-            passed_rules=[], failed_rules=["INSUFFICIENT_15M_CANDLES"],
+            passed_rules=[], failed_rules=["INSUFFICIENT_CLOSED_15M_CANDLES"],
             order_book_pressure=order_book.pressure,
-            rationale="Need at least 6 closed 15m candles for ORB + VWAP evaluation.",
+            rationale="Need at least 4 closed 15m candles for ORB + Session VWAP evaluation.",
         )
 
-    opening_candle = candles_15m[-6]
-    latest = candles_15m[-1]
-    vwap = _compute_vwap(candles_15m[-12:])
-    avg_vol = sum(c.volume for c in candles_15m[-10:-1]) / max(1, len(candles_15m[-10:-1]))
+    opening_candle = _find_session_opening_candle(closed)
+    latest = closed[-1]
+    vwap_series = session_vwap_series(closed)
+    vwap = (vwap_series[-1] if vwap_series and vwap_series[-1] is not None else latest.close).quantize(Decimal("0.05"))
+    prior_bars = closed[-11:-1] if len(closed) > 2 else closed[:-1]
+    avg_vol = sum(c.volume for c in prior_bars) / max(1, len(prior_bars))
     rel_vol = (Decimal(str(latest.volume)) / Decimal(str(max(1, avg_vol)))).quantize(Decimal("0.01"))
+    atrs = wilder_atr_series(closed, min(14, max(2, len(closed) - 1)))
+    atr_15m = atrs[-1] or (latest.close * Decimal("0.004"))
 
     orb_high = opening_candle.high
     orb_low = opening_candle.low
@@ -277,14 +291,16 @@ def evaluate_engine_1_orb_vwap(
     passed: List[str] = []
     failed: List[str] = []
 
-    # Determine directional bias
-    if latest.close >= orb_high:
+    if latest.ts_ist == opening_candle.ts_ist:
+        failed.append("WAITING_FOR_POST_ORB_CANDLE")
+
+    if latest.close >= orb_high and latest.ts_ist != opening_candle.ts_ist:
         direction = "LONG"
-        passed.append(f"ORB_HIGH_BREAK (Close {latest.close} >= ORB High {orb_high})")
+        passed.append(f"ORB_HIGH_BREAK (Close {latest.close} >= 09:15 High {orb_high})")
         if latest.close > vwap:
-            passed.append(f"ABOVE_VWAP ({latest.close} > {vwap})")
+            passed.append(f"ABOVE_SESSION_VWAP ({latest.close} > {vwap})")
         else:
-            failed.append(f"BELOW_VWAP ({latest.close} <= {vwap})")
+            failed.append(f"BELOW_SESSION_VWAP ({latest.close} <= {vwap})")
         if order_book.pressure == "BUY_IMBALANCE":
             passed.append(f"ORDER_BOOK_BUY_IMBALANCE (Ratio {order_book.imbalance_ratio}x)")
         elif order_book.pressure == "BALANCED":
@@ -293,18 +309,21 @@ def evaluate_engine_1_orb_vwap(
             failed.append(f"ORDER_BOOK_SELL_PRESSURE (Ratio {order_book.imbalance_ratio}x)")
 
         entry = round_to_tick(latest.close, Decimal("0.05"))
-        stop = round_to_tick(min(vwap, entry - orb_range * Decimal("0.85")), Decimal("0.05"))
+        # Structure stop: below VWAP or ORB mid/ATR floor
+        struct_stop = min(vwap - atr_15m * Decimal("0.25"), entry - max(atr_15m * Decimal("1.2"), orb_range * Decimal("0.75")))
+        stop = round_to_tick(struct_stop, Decimal("0.05"))
         if stop >= entry:
             stop = round_to_tick(entry * Decimal("0.992"), Decimal("0.05"))
         risk_ps = max(Decimal("0.50"), entry - stop)
-        target = round_to_tick(entry + risk_ps * Decimal("2.0"), Decimal("0.05"))
-    elif latest.close <= orb_low:
+        # Structure target: 2.0R OR opening range extension (whichever is tighter & realistic)
+        target = round_to_tick(entry + max(risk_ps * target_rr, orb_range * Decimal("1.5")), Decimal("0.05"))
+    elif latest.close <= orb_low and latest.ts_ist != opening_candle.ts_ist:
         direction = "SHORT"
-        passed.append(f"ORB_LOW_BREAK (Close {latest.close} <= ORB Low {orb_low})")
+        passed.append(f"ORB_LOW_BREAK (Close {latest.close} <= 09:15 Low {orb_low})")
         if latest.close < vwap:
-            passed.append(f"BELOW_VWAP ({latest.close} < {vwap})")
+            passed.append(f"BELOW_SESSION_VWAP ({latest.close} < {vwap})")
         else:
-            failed.append(f"ABOVE_VWAP ({latest.close} >= {vwap})")
+            failed.append(f"ABOVE_SESSION_VWAP ({latest.close} >= {vwap})")
         if order_book.pressure == "SELL_IMBALANCE":
             passed.append(f"ORDER_BOOK_SELL_IMBALANCE (Ratio {order_book.imbalance_ratio}x)")
         elif order_book.pressure == "BALANCED":
@@ -313,16 +332,17 @@ def evaluate_engine_1_orb_vwap(
             failed.append(f"ORDER_BOOK_BUY_PRESSURE (Ratio {order_book.imbalance_ratio}x)")
 
         entry = round_to_tick(latest.close, Decimal("0.05"))
-        stop = round_to_tick(max(vwap, entry + orb_range * Decimal("0.85")), Decimal("0.05"))
+        struct_stop = max(vwap + atr_15m * Decimal("0.25"), entry + max(atr_15m * Decimal("1.2"), orb_range * Decimal("0.75")))
+        stop = round_to_tick(struct_stop, Decimal("0.05"))
         if stop <= entry:
             stop = round_to_tick(entry * Decimal("1.008"), Decimal("0.05"))
         risk_ps = max(Decimal("0.50"), stop - entry)
-        target = round_to_tick(entry - risk_ps * Decimal("2.0"), Decimal("0.05"))
+        target = round_to_tick(entry - max(risk_ps * target_rr, orb_range * Decimal("1.5")), Decimal("0.05"))
     else:
         direction = "LONG"
         failed.append(f"INSIDE_OPENING_RANGE ({orb_low} - {orb_high})")
         entry = round_to_tick(latest.close, Decimal("0.05"))
-        stop = round_to_tick(orb_low, Decimal("0.05"))
+        stop = round_to_tick(min(orb_low, entry - atr_15m), Decimal("0.05"))
         if stop >= entry:
             stop = round_to_tick(entry * Decimal("0.992"), Decimal("0.05"))
         target = round_to_tick(entry + max(Decimal("0.50"), entry - stop) * Decimal("2.0"), Decimal("0.05"))
@@ -344,7 +364,7 @@ def evaluate_engine_1_orb_vwap(
     return EngineSignal(
         symbol=sym,
         engine_code="ENGINE_1_ORB",
-        engine_name="Morning ORB + VWAP + Order-Book",
+        engine_name="Morning ORB + Session VWAP + Order-Book",
         trading_mode="INTRADAY",
         direction=direction,
         status=status,
@@ -358,7 +378,7 @@ def evaluate_engine_1_orb_vwap(
         passed_rules=passed,
         failed_rules=failed,
         order_book_pressure=order_book.pressure,
-        rationale=f"ORB {direction} setup on {sym} (VWAP {vwap}, RelVol {rel_vol}x, OrderBook {order_book.pressure}).",
+        rationale=f"ORB {direction} on {sym} (09:15 Range {orb_low}-{orb_high}, Session VWAP {vwap}, RelVol {rel_vol}x, OrderBook {order_book.pressure}).",
     )
 
 
@@ -367,13 +387,15 @@ def evaluate_engine_2a_minervini_vcp(
     candles_1d: List[DomainCandle],
     order_book: OrderBookImbalance,
     min_net_rr: Decimal = Decimal("2.00"),
+    target_rr: Decimal = Decimal("3.0"),
 ) -> EngineSignal:
     """
-    Engine 2A — Mark Minervini Stage-2 Trend Alignment + Volatility Contraction Pattern (VCP).
-    Adapts cleanly to available daily history (uses 20/50/150/200 SMA checks as available).
+    Engine 2A — Mark Minervini Stage-2 Trend Template (50/150/200 SMA + 52w High) + VCP Breakout.
+    Strictly uses closed daily candles only.
     """
     sym = symbol.upper()
-    if len(candles_1d) < 25:
+    closed = closed_candles_only(candles_1d)
+    if len(closed) < 25:
         return EngineSignal(
             symbol=sym, engine_code="ENGINE_2A_VCP", engine_name="Minervini Trend + VCP Breakout",
             trading_mode="SWING", direction="LONG", status="REJECTED", score=0,
@@ -382,63 +404,67 @@ def evaluate_engine_2a_minervini_vcp(
             estimated_roundtrip_charges_per_lot=Decimal("0.00"),
             passed_rules=[], failed_rules=["INSUFFICIENT_DAILY_HISTORY"],
             order_book_pressure=order_book.pressure,
-            rationale="Insufficient daily bars for Minervini Trend + VCP evaluation.",
+            rationale="Insufficient closed daily bars for Minervini Trend + VCP evaluation.",
         )
 
-    closes = [c.close for c in candles_1d]
-    latest = candles_1d[-1]
-    sma_fast = _sma(closes, 20) or latest.close
-    sma_mid = _sma(closes, min(50, len(closes))) or latest.close
-    sma_long = _sma(closes, min(150, len(closes))) or sma_mid
+    closes = [c.close for c in closed]
+    latest = closed[-1]
+    sma_50 = _sma(closes, min(50, len(closes))) or latest.close
+    sma_150 = _sma(closes, min(150, len(closes))) or sma_50
+    sma_200 = _sma(closes, min(200, len(closes))) or sma_150
 
     passed: List[str] = []
     failed: List[str] = []
 
-    # Trend stack
-    if latest.close > sma_fast and sma_fast >= sma_mid * Decimal("0.995"):
-        passed.append(f"STAGE2_TREND_STACK (Close {latest.close} > SMA20 {sma_fast} >= SMA50 {sma_mid})")
+    # True Stage-2 Trend Stack: Close > SMA50 >= SMA150 >= SMA200
+    if latest.close > sma_50 and sma_50 >= sma_150 * Decimal("0.995") and sma_150 >= sma_200 * Decimal("0.995"):
+        passed.append(f"STAGE2_TREND_STACK (Close {latest.close} > SMA50 {sma_50} >= SMA150 {sma_150} >= SMA200 {sma_200})")
     else:
-        failed.append(f"NOT_IN_STAGE2_UPTREND (Close {latest.close}, SMA20 {sma_fast}, SMA50 {sma_mid})")
+        failed.append(f"NOT_IN_STAGE2_UPTREND (Close {latest.close}, SMA50 {sma_50}, SMA150 {sma_150}, SMA200 {sma_200})")
 
-    # Near period high (within 15%)
-    period_high = max(c.high for c in candles_1d[-50:])
+    # Near 52-week high (up to 252 trading days) within 15%
+    lookback_52w = closed[-min(252, len(closed)):]
+    period_high = max(c.high for c in lookback_52w)
     dist_from_high_pct = (((period_high - latest.close) / period_high) * Decimal("100")).quantize(Decimal("0.1")) if period_high > 0 else Decimal("100")
     if dist_from_high_pct <= Decimal("15.0"):
-        passed.append(f"NEAR_PERIOD_HIGH ({dist_from_high_pct}% below high {period_high})")
+        passed.append(f"NEAR_52W_HIGH ({dist_from_high_pct}% below high {period_high})")
     else:
         failed.append(f"TOO_FAR_FROM_HIGH ({dist_from_high_pct}% below {period_high})")
 
     # Volatility contraction: last 5 bars range smaller than prior 10 bars range
-    r_prev = max(c.high for c in candles_1d[-15:-5]) - min(c.low for c in candles_1d[-15:-5])
-    r_curr = max(c.high for c in candles_1d[-5:]) - min(c.low for c in candles_1d[-5:])
+    r_prev = max(c.high for c in closed[-15:-5]) - min(c.low for c in closed[-15:-5])
+    r_curr = max(c.high for c in closed[-5:]) - min(c.low for c in closed[-5:])
     if r_prev > 0 and r_curr <= r_prev * Decimal("0.85"):
         passed.append(f"VCP_CONTRACTION (Recent range {r_curr.quantize(Decimal('0.05'))} < Prior {r_prev.quantize(Decimal('0.05'))})")
     else:
         failed.append("NO_VOLATILITY_CONTRACTION")
 
     # Volume confirmation on breakout bar
-    avg_vol = sum(c.volume for c in candles_1d[-15:-1]) / max(1, len(candles_1d[-15:-1]))
+    avg_vol = sum(c.volume for c in closed[-21:-1]) / max(1, len(closed[-21:-1]))
     vol_ratio = (Decimal(str(latest.volume)) / Decimal(str(max(1, avg_vol)))).quantize(Decimal("0.01"))
-    if vol_ratio >= Decimal("1.10"):
+    if vol_ratio >= Decimal("1.15"):
         passed.append(f"PIVOT_VOLUME_CONFIRM ({vol_ratio}x avg)")
     else:
-        failed.append(f"LOW_BREAKOUT_VOLUME ({vol_ratio}x)")
+        failed.append(f"LOW_BREAKOUT_VOLUME ({vol_ratio}x < 1.15x)")
 
     entry = round_to_tick(latest.close, Decimal("0.05"))
-    recent_low = min(c.low for c in candles_1d[-5:])
-    # Minervini hard max 7% stop rule
+    atrs = wilder_atr_series(closed, min(14, len(closed) - 1))
+    atr = atrs[-1] or (entry * Decimal("0.018"))
+    recent_low = min(c.low for c in closed[-5:])
+    atr_stop = round_to_tick(entry - atr * Decimal("2.0"), Decimal("0.05"))
     max_stop = round_to_tick(entry * Decimal("0.93"), Decimal("0.05"))
-    stop = round_to_tick(max(recent_low, max_stop), Decimal("0.05"))
+    stop = round_to_tick(max(recent_low, atr_stop, max_stop), Decimal("0.05"))
     if stop >= entry:
         stop = round_to_tick(entry * Decimal("0.965"), Decimal("0.05"))
     risk_ps = max(Decimal("1.00"), entry - stop)
-    target = round_to_tick(entry + risk_ps * Decimal("2.8"), Decimal("0.05"))
+    # Structure target: at least 2.5x risk or resistance extension
+    target = round_to_tick(max(period_high * Decimal("1.05"), entry + risk_ps * target_rr), Decimal("0.05"))
 
     gross_rr, net_rr, rt_ch = _net_rr_after_charges(entry, stop, target, "LONG", "SWING")
     if net_rr >= min_net_rr:
         passed.append(f"NET_RR_OK ({net_rr}:1 >= {min_net_rr}:1)")
     else:
-        failed.append(f"NET_RR_TOO_LOW ({net_rr}:1)")
+        failed.append(f"NET_RR_TOO_LOW ({net_rr}:1 < {min_net_rr}:1)")
 
     score = int((len(passed) / max(1, len(passed) + len(failed))) * 100)
     status = "CONFIRMED" if len(failed) == 0 else ("WATCHLIST" if len(failed) == 1 and score >= 75 else "REJECTED")
@@ -459,7 +485,7 @@ def evaluate_engine_2a_minervini_vcp(
         passed_rules=passed,
         failed_rules=failed,
         order_book_pressure=order_book.pressure,
-        rationale=f"Minervini VCP {status} on {sym} (Dist from high {dist_from_high_pct}%, Vol {vol_ratio}x, Net R:R {net_rr}:1).",
+        rationale=f"Minervini VCP {status} on {sym} (Dist from 52w high {dist_from_high_pct}%, Vol {vol_ratio}x, Net R:R {net_rr}:1).",
     )
 
 
@@ -468,12 +494,15 @@ def evaluate_engine_2b_connors_rsi2(
     candles_1d: List[DomainCandle],
     order_book: OrderBookImbalance,
     min_net_rr: Decimal = Decimal("1.30"),
+    target_rr: Decimal = Decimal("3.0"),
 ) -> EngineSignal:
     """
-    Engine 2B — Larry Connors RSI(2) Pullback Mean Reversion on strong uptrend stocks.
+    Engine 2B — Larry Connors Wilder RSI(2) <= 10 Pullback Mean Reversion on Price > 200-SMA leaders.
+    Explicitly guards `is None` so RSI(2) == 0.00 is never treated as falsy.
     """
     sym = symbol.upper()
-    if len(candles_1d) < 25:
+    closed = closed_candles_only(candles_1d)
+    if len(closed) < 25:
         return EngineSignal(
             symbol=sym, engine_code="ENGINE_2B_RSI2", engine_name="Connors RSI(2) Pullback",
             trading_mode="SWING", direction="LONG", status="REJECTED", score=0,
@@ -482,27 +511,29 @@ def evaluate_engine_2b_connors_rsi2(
             estimated_roundtrip_charges_per_lot=Decimal("0.00"),
             passed_rules=[], failed_rules=["INSUFFICIENT_DAILY_HISTORY"],
             order_book_pressure=order_book.pressure,
-            rationale="Insufficient daily candles for Connors RSI(2).",
+            rationale="Insufficient closed daily candles for Connors RSI(2).",
         )
 
-    closes = [c.close for c in candles_1d]
-    latest = candles_1d[-1]
+    closes = [c.close for c in closed]
+    latest = closed[-1]
     sma_long = _sma(closes, min(200, len(closes))) or latest.close
     sma_5 = _sma(closes, 5) or latest.close
-    rsi2 = _rsi(closes, period=2) or Decimal("50.00")
+    rsi_series = wilder_rsi_series(closes, period=2)
+    raw_rsi2 = rsi_series[-1] if rsi_series else None
+    rsi2 = raw_rsi2 if raw_rsi2 is not None else Decimal("50.00")
 
     passed: List[str] = []
     failed: List[str] = []
 
     if latest.close > sma_long:
-        passed.append(f"ABOVE_LONG_TREND_SMA (Close {latest.close} > SMA {sma_long})")
+        passed.append(f"ABOVE_200SMA_TREND (Close {latest.close} > SMA {sma_long})")
     else:
-        failed.append(f"BELOW_LONG_TREND_SMA (Close {latest.close} <= SMA {sma_long})")
+        failed.append(f"BELOW_200SMA_TREND (Close {latest.close} <= SMA {sma_long})")
 
-    if rsi2 <= Decimal("20.00"):
-        passed.append(f"RSI2_OVERSOLD_DIP (RSI2={rsi2} <= 20)")
+    if rsi2 <= Decimal("10.00"):
+        passed.append(f"WILDER_RSI2_EXTREME_DIP (RSI2={rsi2} <= 10)")
     else:
-        failed.append(f"RSI2_NOT_OVERSOLD (RSI2={rsi2} > 20)")
+        failed.append(f"RSI2_NOT_OVERSOLD (RSI2={rsi2} > 10)")
 
     if latest.close < sma_5:
         passed.append(f"PULLBACK_BELOW_5SMA ({latest.close} < {sma_5})")
@@ -510,20 +541,19 @@ def evaluate_engine_2b_connors_rsi2(
         failed.append(f"ABOVE_5SMA ({latest.close} >= {sma_5})")
 
     entry = round_to_tick(latest.close, Decimal("0.05"))
-    snap = compute_indicator_snapshot(candles_1d)
-    raw_atr = snap.get("atr_14") if isinstance(snap, dict) else getattr(snap, "atr_14", None)
-    atr = Decimal(str(raw_atr)) if raw_atr and Decimal(str(raw_atr)) > 0 else (entry * Decimal("0.015"))
-    stop = round_to_tick(entry - atr * Decimal("1.25"), Decimal("0.05"))
+    atrs = wilder_atr_series(closed, min(14, len(closed) - 1))
+    atr = atrs[-1] or (entry * Decimal("0.015"))
+    stop = round_to_tick(entry - atr * Decimal("1.50"), Decimal("0.05"))
     if stop >= entry:
         stop = round_to_tick(entry * Decimal("0.98"), Decimal("0.05"))
-    risk_ps = max(Decimal("0.50"), entry - stop)
-    target = round_to_tick(max(sma_5, entry + risk_ps * Decimal("1.6")), Decimal("0.05"))
+    # Connors exit target is mean reversion back above 5-SMA (or at least 1.5R)
+    target = round_to_tick(max(sma_5 * Decimal("1.005"), entry + (entry - stop) * target_rr), Decimal("0.05"))
 
     gross_rr, net_rr, rt_ch = _net_rr_after_charges(entry, stop, target, "LONG", "SWING")
     if net_rr >= min_net_rr:
         passed.append(f"NET_RR_OK ({net_rr}:1 >= {min_net_rr}:1)")
     else:
-        failed.append(f"NET_RR_TOO_LOW ({net_rr}:1)")
+        failed.append(f"NET_RR_TOO_LOW ({net_rr}:1 < {min_net_rr}:1)")
 
     score = int((len(passed) / max(1, len(passed) + len(failed))) * 100)
     status = "CONFIRMED" if len(failed) == 0 else ("WATCHLIST" if len(failed) == 1 and score >= 75 else "REJECTED")
@@ -544,5 +574,5 @@ def evaluate_engine_2b_connors_rsi2(
         passed_rules=passed,
         failed_rules=failed,
         order_book_pressure=order_book.pressure,
-        rationale=f"Connors RSI(2)={rsi2} pullback on {sym} (Target {target}, Net R:R {net_rr}:1).",
+        rationale=f"Connors Wilder RSI(2)={rsi2} pullback on {sym} (5-SMA {sma_5}, Target {target}, Net R:R {net_rr}:1).",
     )

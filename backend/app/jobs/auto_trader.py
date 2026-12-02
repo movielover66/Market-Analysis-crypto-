@@ -18,10 +18,19 @@ from typing import Any, Dict, List, Optional
 
 from ..domain.candles.aggregator import DomainCandle
 from ..domain.paper.simulator import PaperPosition, PaperTradingSimulator
-from ..domain.risk.risk_engine import CostProfile, compute_leg_charges, round_to_tick
+from ..domain.risk.risk_engine import (
+    AccountRiskState,
+    CostProfile,
+    RiskEvaluationInput,
+    RiskParameters,
+    compute_leg_charges,
+    evaluate_trade_risk,
+    round_to_tick,
+)
 from ..domain.strategies.three_engine import (
     EngineSignal,
     RegimeAssessment,
+    compute_atr_pct,
     compute_order_book_imbalance,
     evaluate_engine_1_orb_vwap,
     evaluate_engine_2a_minervini_vcp,
@@ -64,24 +73,39 @@ def get_horizon_meta(engine_code: str, trading_mode: str = "INTRADAY") -> Dict[s
 @dataclass
 class AutoTraderConfig:
     enabled: bool = True
-    starting_balance_inr: Decimal = Decimal("100000.00")
-    per_trade_amount_inr: Decimal = Decimal("20000.00")
-    max_open_positions: int = 4
-    daily_loss_limit_pct: Decimal = Decimal("1.50")
+    total_capital_inr: Decimal = Decimal("100000.00")
+    active_capital_pct: Decimal = Decimal("50.0")
+    starting_balance_inr: Decimal = Decimal("50000.00")
+    backup_vault_inr: Decimal = Decimal("50000.00")
+    per_trade_capital_pct: Decimal = Decimal("10.0")
+    per_trade_amount_inr: Decimal = Decimal("5000.00")
+    risk_per_trade_pct: Decimal = Decimal("2.00")
+    target_rr_ratio: Decimal = Decimal("3.0")
+    max_daily_trades: int = 3
+    max_open_positions: int = 3
+    daily_loss_limit_pct: Decimal = Decimal("4.00")
     intraday_leverage: Decimal = Decimal("1.0")
     max_consecutive_losses: int = 3
     enable_engine_1_orb: bool = True
     enable_engine_2a_vcp: bool = True
     enable_engine_2b_rsi2: bool = True
     enable_news_shield: bool = True
+    enable_afternoon_window: bool = True
     intraday_square_off_hhmm: str = "15:15"
     daily_summary_hhmm: str = "15:30"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "total_capital_inr": str(self.total_capital_inr.quantize(Decimal("0.01"))),
+            "active_capital_pct": str(self.active_capital_pct.quantize(Decimal("0.1"))),
             "starting_balance_inr": str(self.starting_balance_inr.quantize(Decimal("0.01"))),
+            "backup_vault_inr": str(self.backup_vault_inr.quantize(Decimal("0.01"))),
+            "per_trade_capital_pct": str(self.per_trade_capital_pct.quantize(Decimal("0.1"))),
             "per_trade_amount_inr": str(self.per_trade_amount_inr.quantize(Decimal("0.01"))),
+            "risk_per_trade_pct": str(self.risk_per_trade_pct.quantize(Decimal("0.01"))),
+            "target_rr_ratio": str(self.target_rr_ratio.quantize(Decimal("0.1"))),
+            "max_daily_trades": self.max_daily_trades,
             "max_open_positions": self.max_open_positions,
             "daily_loss_limit_pct": str(self.daily_loss_limit_pct.quantize(Decimal("0.01"))),
             "intraday_leverage": str(self.intraday_leverage.quantize(Decimal("0.1"))),
@@ -90,6 +114,7 @@ class AutoTraderConfig:
             "enable_engine_2a_vcp": self.enable_engine_2a_vcp,
             "enable_engine_2b_rsi2": self.enable_engine_2b_rsi2,
             "enable_news_shield": self.enable_news_shield,
+            "enable_afternoon_window": self.enable_afternoon_window,
             "intraday_square_off_hhmm": self.intraday_square_off_hhmm,
             "daily_summary_hhmm": self.daily_summary_hhmm,
         }
@@ -106,6 +131,13 @@ class AutoPaperTrader:
         self.execution_log: List[Dict[str, Any]] = []
         self.last_cycle_ist: Optional[str] = None
         self.last_daily_summary_date: Optional[str] = None
+        self.last_trading_date: Optional[str] = None
+        self.data_health: Dict[str, Any] = {
+            "missing_ltp_symbols": [],
+            "stale_symbols": [],
+            "checked_at_ist": None,
+            "healthy": True,
+        }
         self.last_scan_stats: Dict[str, Any] = {
             'scanned_symbols': 0,
             'evaluated_count': 0,
@@ -118,16 +150,40 @@ class AutoPaperTrader:
         c = self.config
         if "enabled" in updates and updates["enabled"] is not None:
             c.enabled = bool(updates["enabled"])
+        if "active_capital_pct" in updates and updates["active_capital_pct"] is not None:
+            pct = max(Decimal("10.0"), min(Decimal("100.0"), Decimal(str(updates["active_capital_pct"]))))
+            c.active_capital_pct = pct.quantize(Decimal("0.1"))
+        if "total_capital_inr" in updates and updates["total_capital_inr"] is not None:
+            tot = Decimal(str(updates["total_capital_inr"]))
+            if tot < Decimal("0.00") or tot > Decimal("200000000.00"):
+                raise ValueError("total_capital_inr must be between ₹0 and ₹20,00,00,000")
+            c.total_capital_inr = tot.quantize(Decimal("0.01"))
+            c.starting_balance_inr = (c.total_capital_inr * c.active_capital_pct / Decimal("100")).quantize(Decimal("0.01"))
+            c.backup_vault_inr = (c.total_capital_inr - c.starting_balance_inr).quantize(Decimal("0.01"))
+            if "per_trade_amount_inr" not in updates:
+                c.per_trade_amount_inr = (c.starting_balance_inr * c.per_trade_capital_pct / Decimal("100")).quantize(Decimal("0.01"))
+            if c.per_trade_amount_inr > c.starting_balance_inr and c.starting_balance_inr >= Decimal("1000.00"):
+                c.per_trade_amount_inr = c.starting_balance_inr
         if "starting_balance_inr" in updates and updates["starting_balance_inr"] is not None:
             val = Decimal(str(updates["starting_balance_inr"]))
-            if val < Decimal("5000.00") or val > Decimal("100000000.00"):
-                raise ValueError("starting_balance_inr must be between ₹5,000 and ₹10,00,00,000")
+            if val < Decimal("0.00") or val > Decimal("100000000.00"):
+                raise ValueError("starting_balance_inr must be between ₹0 and ₹10,00,00,000")
             c.starting_balance_inr = val.quantize(Decimal("0.01"))
+            if "total_capital_inr" not in updates:
+                c.total_capital_inr = (c.starting_balance_inr + c.backup_vault_inr).quantize(Decimal("0.01"))
+        if "risk_per_trade_pct" in updates and updates["risk_per_trade_pct"] is not None:
+            c.risk_per_trade_pct = max(Decimal("0.25"), min(Decimal("10.00"), Decimal(str(updates["risk_per_trade_pct"])))).quantize(Decimal("0.01"))
+        if "target_rr_ratio" in updates and updates["target_rr_ratio"] is not None:
+            c.target_rr_ratio = max(Decimal("1.5"), min(Decimal("6.0"), Decimal(str(updates["target_rr_ratio"])))).quantize(Decimal("0.1"))
+        if "max_daily_trades" in updates and updates["max_daily_trades"] is not None:
+            c.max_daily_trades = max(1, min(15, int(updates["max_daily_trades"])))
+        if "enable_afternoon_window" in updates and updates["enable_afternoon_window"] is not None:
+            c.enable_afternoon_window = bool(updates["enable_afternoon_window"])
         if "per_trade_amount_inr" in updates and updates["per_trade_amount_inr"] is not None:
             val = Decimal(str(updates["per_trade_amount_inr"]))
-            if val < Decimal("1000.00") or val > c.starting_balance_inr:
-                raise ValueError("per_trade_amount_inr must be >= ₹1,000 and <= starting_balance_inr")
-            c.per_trade_amount_inr = val.quantize(Decimal("0.01"))
+            if val < Decimal("0.00"):
+                raise ValueError("per_trade_amount_inr must be >= ₹0")
+            c.per_trade_amount_inr = min(val, c.starting_balance_inr).quantize(Decimal("0.01")) if c.starting_balance_inr > 0 else val.quantize(Decimal("0.01"))
         if "max_open_positions" in updates and updates["max_open_positions"] is not None:
             c.max_open_positions = max(1, min(15, int(updates["max_open_positions"])))
         if "daily_loss_limit_pct" in updates and updates["daily_loss_limit_pct"] is not None:
@@ -144,6 +200,20 @@ class AutoPaperTrader:
             self.kill_switch_reason = None
             self.consecutive_losses = 0
         return c.to_dict()
+
+    def reset_daily_if_new_day(self, today_str: str) -> bool:
+        """Auto-resets daily kill-switch and consecutive losses on a new IST trading day."""
+        if self.last_trading_date and self.last_trading_date != today_str:
+            was_killed = self.kill_switch_active
+            self.kill_switch_active = False
+            self.kill_switch_reason = None
+            self.consecutive_losses = 0
+            self.last_trading_date = today_str
+            if was_killed:
+                self._log("DAILY_KILL_SWITCH_RESET", {"new_date": today_str})
+            return was_killed
+        self.last_trading_date = today_str
+        return False
 
     def _log(self, event: str, details: Dict[str, Any]) -> None:
         now_ist = datetime.datetime.now(IST).isoformat()
@@ -188,9 +258,11 @@ class AutoPaperTrader:
         actions: List[Dict[str, Any]] = []
 
         open_positions = [p for p in simulator.positions.values() if p.user_id == user_id and p.status == "OPEN"]
+        missing_ltps: List[str] = []
         for pos in open_positions:
             ltp = live_ltps.get(pos.symbol.upper())
             if ltp is None or ltp <= 0:
+                missing_ltps.append(pos.symbol.upper())
                 continue
 
             ref_sl = pos.initial_stop_loss if pos.initial_stop_loss is not None else pos.stop_loss
@@ -213,7 +285,7 @@ class AutoPaperTrader:
                         paper_store.close_position(closed)
                     except Exception:
                         pass
-                self._update_streak_and_kill_switch(user_id, simulator, closed)
+                self._update_streak_and_kill_switch(user_id, simulator, closed, dt_ist)
                 act = {"action": "CLOSED", "reason": "TARGET_HIT", "symbol": pos.symbol, "engine": pos.engine_code, "net_pnl_inr": str(closed.net_pnl_inr), "outcome": closed.outcome}
                 actions.append(act)
                 self._log("AUTO_CLOSE_TARGET", act)
@@ -246,7 +318,7 @@ class AutoPaperTrader:
                         paper_store.close_position(closed)
                     except Exception:
                         pass
-                self._update_streak_and_kill_switch(user_id, simulator, closed)
+                self._update_streak_and_kill_switch(user_id, simulator, closed, dt_ist)
                 act = {"action": "CLOSED", "reason": reason, "symbol": pos.symbol, "engine": pos.engine_code, "net_pnl_inr": str(closed.net_pnl_inr), "outcome": closed.outcome}
                 actions.append(act)
                 self._log("AUTO_CLOSE_SL", act)
@@ -278,7 +350,7 @@ class AutoPaperTrader:
                         paper_store.close_position(closed)
                     except Exception:
                         pass
-                self._update_streak_and_kill_switch(user_id, simulator, closed)
+                self._update_streak_and_kill_switch(user_id, simulator, closed, dt_ist)
                 act = {"action": "CLOSED", "reason": "INTRADAY_SQUARE_OFF", "symbol": pos.symbol, "engine": pos.engine_code, "net_pnl_inr": str(closed.net_pnl_inr), "outcome": closed.outcome}
                 actions.append(act)
                 self._log("AUTO_SQUARE_OFF", act)
@@ -308,6 +380,14 @@ class AutoPaperTrader:
                     actions.append(act)
                     self._log("TRAILING_SL_UPDATE", act)
 
+        self.data_health = {
+            "missing_ltp_symbols": sorted(set(missing_ltps)),
+            "stale_symbols": [],
+            "checked_at_ist": dt_ist.isoformat(),
+            "healthy": len(missing_ltps) == 0,
+        }
+        if missing_ltps:
+            self._log("DATA_HEALTH_MISSING_LTP", {"symbols": sorted(set(missing_ltps))})
         return actions
 
     def _update_streak_and_kill_switch(
@@ -315,6 +395,7 @@ class AutoPaperTrader:
         user_id: str,
         simulator: PaperTradingSimulator,
         closed_pos: PaperPosition,
+        now_ist: Optional[datetime.datetime] = None,
     ) -> None:
         if closed_pos.net_pnl_inr < Decimal("0.00"):
             self.consecutive_losses += 1
@@ -328,7 +409,7 @@ class AutoPaperTrader:
             return
 
         # Daily loss limit check
-        today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+        today_str = (now_ist or datetime.datetime.now(IST)).strftime("%Y-%m-%d")
         today_realised = sum(
             (
                 p.net_pnl_inr
@@ -363,6 +444,7 @@ class AutoPaperTrader:
     ) -> Dict[str, Any]:
         dt_ist = now_ist or datetime.datetime.now(IST)
         self.last_cycle_ist = dt_ist.isoformat()
+        self.reset_daily_if_new_day(dt_ist.strftime("%Y-%m-%d"))
 
         # First monitor & manage existing open positions on live LTP
         monitor_actions = self.monitor_open_positions(
@@ -375,7 +457,8 @@ class AutoPaperTrader:
         )
 
         # Engine 0: Market Regime Gate
-        regime = evaluate_market_regime(indices_snapshot, advances=advances, declines=declines)
+        atr_samples = [a for a in (compute_atr_pct(candles_1d_by_sym.get(s.upper(), [])) for s in symbols) if a is not None]
+        regime = evaluate_market_regime(indices_snapshot, advances=advances, declines=declines, sample_atr_pcts=atr_samples)
         self.last_regime = regime
 
         # Evaluate all enabled engines across live symbols
@@ -386,11 +469,11 @@ class AutoPaperTrader:
             c1d = candles_1d_by_sym.get(s_up, [])
             ob = compute_order_book_imbalance(s_up, depth=depth_by_sym.get(s_up), candles=c15 or c1d)
             if self.config.enable_engine_1_orb and c15:
-                signals.append(evaluate_engine_1_orb_vwap(s_up, c15, ob))
+                signals.append(evaluate_engine_1_orb_vwap(s_up, c15, ob, target_rr=self.config.target_rr_ratio))
             if self.config.enable_engine_2a_vcp and c1d:
-                signals.append(evaluate_engine_2a_minervini_vcp(s_up, c1d, ob))
+                signals.append(evaluate_engine_2a_minervini_vcp(s_up, c1d, ob, target_rr=self.config.target_rr_ratio))
             if self.config.enable_engine_2b_rsi2 and c1d:
-                signals.append(evaluate_engine_2b_connors_rsi2(s_up, c1d, ob))
+                signals.append(evaluate_engine_2b_connors_rsi2(s_up, c1d, ob, target_rr=self.config.target_rr_ratio))
 
         signals.sort(key=lambda s: (1 if s.status == "CONFIRMED" else 0, s.score, s.expected_net_rr), reverse=True)
         self.last_signals = [self._ser_signal(s) for s in signals[:50]]
@@ -416,10 +499,24 @@ class AutoPaperTrader:
             available_cash = Decimal(ledger["available_cash_inr"])
             open_symbols = {p.symbol for p in simulator.positions.values() if p.user_id == user_id and p.status == "OPEN"}
             open_count = len(open_symbols)
+            # Auto-unlock Backup Vault ONLY if Active Desk cash is exhausted (< ₹2,000 & 0 open trades)
+            if available_cash < Decimal("2000.00") and open_count == 0 and self.config.backup_vault_inr > Decimal("0.00"):
+                unlocked = self.config.backup_vault_inr
+                self.config.starting_balance_inr = (self.config.starting_balance_inr + unlocked).quantize(Decimal("0.01"))
+                self.config.backup_vault_inr = Decimal("0.00")
+                ledger = simulator.account_ledger(user_id, self.config.starting_balance_inr, live_ltps)
+                available_cash = Decimal(ledger["available_cash_inr"])
+                self._log("BACKUP_VAULT_UNLOCKED", {"unlocked_inr": str(unlocked), "new_active_base": str(self.config.starting_balance_inr)})
+
+            today_str = dt_ist.strftime("%Y-%m-%d")
+            today_opened_count = sum(
+                1 for p in simulator.positions.values()
+                if p.user_id == user_id and (p.opened_at_ist or "").startswith(today_str)
+            )
             news_map = {k.upper(): v.upper() for k, v in (news_risk_by_sym or {}).items()}
 
             for sig in signals:
-                if open_count >= self.config.max_open_positions:
+                if open_count >= self.config.max_open_positions or today_opened_count >= self.config.max_daily_trades:
                     break
                 if sig.status != "CONFIRMED":
                     continue
@@ -431,7 +528,11 @@ class AutoPaperTrader:
                     if sent in ("BEARISH", "HIGH_RISK"):
                         blocked_reasons.append(f"{sig.symbol}: Blocked by Gemini News Shield ({sent})")
                         continue
-                # Size from user's configured per_trade_amount_inr & intraday_leverage (MIS 1x-5x; Swing strictly 1x)
+                # Enforce Engine 0 recommended_engines gate
+                if regime.recommended_engines and sig.engine_code not in regime.recommended_engines:
+                    blocked_reasons.append(f"{sig.symbol} ({sig.engine_code}): Gated by {regime.regime} regime")
+                    continue
+                # Risk-engine sizing: size by SL distance (max 1.0% capital risk per trade) capped by per_trade_amount_inr * leverage
                 alloc = min(self.config.per_trade_amount_inr, available_cash)
                 eff_lev = (
                     min(Decimal("5.0"), max(Decimal("1.0"), self.config.intraday_leverage))
@@ -441,7 +542,32 @@ class AutoPaperTrader:
                 buying_power = (alloc * eff_lev).quantize(Decimal("0.01"))
                 if sig.entry_price <= 0 or buying_power < sig.entry_price:
                     continue
-                qty = int(buying_power // sig.entry_price)
+                max_cap_qty = int(buying_power // sig.entry_price)
+                r_params = RiskParameters(
+                    capital_inr=self.config.starting_balance_inr,
+                    risk_per_trade_pct=self.config.risk_per_trade_pct,
+                    daily_loss_limit_pct=self.config.daily_loss_limit_pct,
+                    max_open_positions=self.config.max_open_positions,
+                    max_single_position_exposure_pct=Decimal("100.0"),
+                    minimum_net_rr=Decimal("1.20"),
+                )
+                r_dec = evaluate_trade_risk(
+                    RiskEvaluationInput(
+                        symbol=sig.symbol,
+                        direction=sig.direction,
+                        trading_mode=sig.trading_mode,
+                        entry_price=sig.entry_price,
+                        stop_loss=sig.stop_loss,
+                        target_price=sig.target_price,
+                        freshness="LIVE",
+                        instrument_status="ACTIVE",
+                        strategy_confirmed=True,
+                        mtf_aligned=True,
+                    ),
+                    r_params,
+                    AccountRiskState(current_open_positions=open_count),
+                )
+                qty = min(max_cap_qty, r_dec.quantity) if (r_dec.approved and r_dec.quantity >= 1) else max_cap_qty
                 if qty < 1:
                     continue
                 pos = simulator.open_paper_position(
@@ -462,6 +588,7 @@ class AutoPaperTrader:
                 available_cash -= margin_used + pos.entry_charges_inr
                 open_symbols.add(sig.symbol)
                 open_count += 1
+                today_opened_count += 1
                 hm = get_horizon_meta(pos.engine_code, pos.trading_mode)
                 opened_info = {
                     "position_id": pos.position_id,

@@ -333,7 +333,7 @@ class NewsAndAlertsService:
             s_up = sym.upper()
             best = "NEUTRAL"
             for it in all_items:
-                if it.related_symbol == s_up or s_up in it.headline.upper():
+                if it.related_symbol == s_up or bool(re.search(rf'\b{re.escape(s_up)}\b', it.headline.upper())):
                     if priority.get(it.sentiment, 0) > priority.get(best, 0):
                         best = it.sentiment
             out[s_up] = best
@@ -343,7 +343,7 @@ class NewsAndAlertsService:
         items = list(self._news_by_hash.values())
         if symbol:
             s = symbol.strip().upper()
-            items = [x for x in items if x.related_symbol == s or s in x.headline.upper()]
+            items = [x for x in items if x.related_symbol == s or bool(re.search(rf'\b{re.escape(s)}\b', x.headline.upper()))]
         return sorted(items, key=lambda x: x.published_epoch, reverse=True)
 
     def evaluate_closed_candle_price_alert(

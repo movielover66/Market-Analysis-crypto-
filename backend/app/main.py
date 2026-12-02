@@ -17,7 +17,9 @@ from .core.auth import LoginThrottle
 from .core.errors import register_exception_handlers
 from .core.logging import configure_logging
 from .core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
+from .domain.calendar.nse_calendar import is_trading_day
 from .domain.paper.simulator import PaperTradingSimulator
+from .domain.risk.risk_engine import CostProfile, compute_leg_charges
 from .providers.angel_one_provider import AngelOneProvider
 from .providers.demo_provider import DemoMarketDataProvider
 from .domain.universe.nse_universe import NSE_LIQUID_CASH_UNIVERSE
@@ -119,13 +121,17 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         gross_pnl = Decimal("0.00")
                         net_pnl = Decimal("0.00")
                         outcome = None
+                        prof = CostProfile.for_mode(t_mode)
+                        entry_ch = compute_leg_charges(buy * Decimal(str(qty)), is_buy=(direction == "LONG"), profile=prof) if buy > 0 else Decimal("0.00")
+                        exit_ch = Decimal("0.00")
                         if status == "CLOSED" and exit_price and buy > 0:
                             gross_pnl = (
                                 ((exit_price - buy) * Decimal(str(qty)))
                                 if direction == "LONG"
                                 else ((buy - exit_price) * Decimal(str(qty)))
                             ).quantize(Decimal("0.01"))
-                            net_pnl = gross_pnl
+                            exit_ch = compute_leg_charges(exit_price * Decimal(str(qty)), is_buy=(direction == "SHORT"), profile=prof)
+                            net_pnl = (gross_pnl - entry_ch - exit_ch).quantize(Decimal("0.01"))
                             outcome = "WIN" if net_pnl > 0 else ("LOSS" if net_pnl < 0 else "BREAKEVEN")
                         pos = PaperPosition(
                             position_id=str(row.get("id") or ""), user_id=cfg.owner_id, plan_id=None,
@@ -134,6 +140,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                             stop_loss=Decimal(str(row.get("stop_loss_inr") or "0")),
                             target_price=Decimal(str(row.get("target_inr") or "0")),
                             exit_fill_price=exit_price, exit_reason="SUPABASE_RESTORED" if status == "CLOSED" else None,
+                            entry_charges_inr=entry_ch, exit_charges_inr=exit_ch,
                             gross_pnl_inr=gross_pnl, net_pnl_inr=net_pnl,
                             opened_at_ist=created, closed_at_ist=closed_ist,
                             engine_code=eng_code, outcome=outcome,
@@ -199,6 +206,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         """
         from decimal import Decimal
         from .core.auth import verify_hs256_jwt
+        from .api.v1.endpoints.intelligence import select_top_active_stocks
         token = (websocket.query_params.get("token") or "").strip()
         authed_user_id: Optional[str] = None
         if token:
@@ -348,7 +356,8 @@ async def _ist_background_scheduler(app: FastAPI) -> None:
     IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     sent_morning_date: Optional[str] = None
     sent_eod_date: Optional[str] = None
-    last_scan_minute: int = -1
+    last_scan_slot: Optional[str] = None
+    last_monitor_minute: int = -1
 
     class _DummyReq:
         def __init__(self, app_ref: FastAPI) -> None:
@@ -364,8 +373,8 @@ async def _ist_background_scheduler(app: FastAPI) -> None:
             prov = getattr(app.state, "market_provider", None)
             if prov and hasattr(prov, "is_session_expired") and prov.is_session_expired() and hasattr(prov, "ensure_session"):
                 await asyncio.to_thread(prov.ensure_session)
-            # Mon=0 .. Fri=4
-            if now_ist.weekday() < 5:
+            # Official NSE trading day check (weekdays minus NSE holidays)
+            if is_trading_day(now_ist.date()):
                 today = now_ist.strftime("%Y-%m-%d")
                 hhmm = now_ist.strftime("%H:%M")
                 cfg = app.state.settings
@@ -388,16 +397,22 @@ async def _ist_background_scheduler(app: FastAPI) -> None:
                     except Exception as exc:
                         logger.warning(f"Morning brief scheduler error: {type(exc).__name__}: {exc}")
 
-                # 2. 09:30 - 11:30 IST (every 5 mins): 3-Engine Auto-Scan & Entry
-                if "09:30" <= hhmm <= "11:30" and at.config.enabled and (now_ist.minute % 5 == 0) and last_scan_minute != now_ist.minute:
+                at.reset_daily_if_new_day(today)
+                scan_slot = f"{today}:{now_ist.hour:02d}:{now_ist.minute // 5}"
+
+                # 2. Morning (09:30-11:30) & Afternoon Power Window (13:15-14:30) — skips 11:30-13:15 midday chop
+                in_morning = "09:30" <= hhmm <= "11:30"
+                in_afternoon = getattr(at.config, "enable_afternoon_window", True) and ("13:15" <= hhmm <= "14:30")
+                if (in_morning or in_afternoon) and at.config.enabled and last_scan_slot != scan_slot:
                     try:
                         await asyncio.to_thread(_execute_three_engine_cycle, dummy_req, cfg.owner_id, 30, True)
-                        last_scan_minute = now_ist.minute
+                        last_scan_slot = scan_slot
                     except Exception as exc:
                         logger.warning(f"Auto-scan scheduler error: {type(exc).__name__}: {exc}")
 
-                # 3. 09:16 - 15:17 IST (every 60s): Live Position Monitor (SL/Target/Breakeven/Trail/15:15 Square-Off)
-                if "09:16" <= hhmm <= "15:17":
+                # 3. 09:16 - 15:17 IST (every ~60s): Live Position Monitor (SL/Target/Breakeven/Trail/15:15 Square-Off)
+                if "09:16" <= hhmm <= "15:17" and last_monitor_minute != now_ist.minute:
+                    last_monitor_minute = now_ist.minute
                     open_syms = [p.symbol for p in sim.positions.values() if p.user_id == cfg.owner_id and p.status == "OPEN"]
                     if open_syms:
                         try:
@@ -419,7 +434,7 @@ async def _ist_background_scheduler(app: FastAPI) -> None:
             break
         except Exception as exc:
             logger.warning(f"Scheduler loop error: {type(exc).__name__}: {exc}")
-        await asyncio.sleep(60)
+        await asyncio.sleep(20)
 
 
 app = create_app()

@@ -15,7 +15,7 @@ import {
 import { TechnicalChartCanvas } from '../charts/TechnicalChartCanvas';
 import { LoginScreen } from '../components/LoginScreen';
 
-type SectionId = 'desk' | 'scanner' | 'portfolio' | 'chart' | 'news' | 'system';
+type SectionId = 'desk' | 'scanner' | 'portfolio' | 'chart' | 'lab' | 'news' | 'system';
 type HorizonId = 'intraday' | 'swing' | 'positional' | 'indices';
 type ScanStatusFilter = 'ALL' | 'CONFIRMED' | 'WATCHLIST' | 'REJECTED';
 type ScanHorizonFilter = 'ALL' | 'intraday' | 'swing' | 'positional';
@@ -157,11 +157,22 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
   const [journalList, setJournalList] = useState<any[]>([]);
   const [journalNote, setJournalNote] = useState('');
 
+  // Strategy Lab (3-Engine & CSV Backtest)
+  const [labSymbol, setLabSymbol] = useState('RELIANCE');
+  const [labStrategy, setLabStrategy] = useState('ENGINE_2A_VCP');
+  const [labCsvText, setLabCsvText] = useState('');
+  const [labResult, setLabResult] = useState<any>(null);
+  const [labRunning, setLabRunning] = useState(false);
+
   // Config & Actions
   const [cfgBalance, setCfgBalance] = useState('100000');
-  const [cfgPerTrade, setCfgPerTrade] = useState('20000');
-  const [cfgMaxPos, setCfgMaxPos] = useState('4');
-  const [cfgDailyLoss, setCfgDailyLoss] = useState('1.50');
+  const [cfgPerTrade, setCfgPerTrade] = useState('5000');
+  const [cfgMaxPos, setCfgMaxPos] = useState('3');
+  const [cfgDailyLoss, setCfgDailyLoss] = useState('4.00');
+  const [cfgRiskPct, setCfgRiskPct] = useState('2.00');
+  const [cfgTargetRR, setCfgTargetRR] = useState('3.0');
+  const [cfgMaxDaily, setCfgMaxDaily] = useState('3');
+  const [cfgAfternoon, setCfgAfternoon] = useState(true);
   const [cfgLeverage, setCfgLeverage] = useState('1');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const prevLtpRef = useRef<Record<string, number>>({});
@@ -345,10 +356,15 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
     try {
       await apiPut('/api/v1/auto-trader/config', {
         enabled: cfgEnabled,
-        starting_balance_inr: Number(cfgBalance) || 100000,
-        per_trade_amount_inr: Number(cfgPerTrade) || 20000,
-        max_open_positions: Number(cfgMaxPos) || 4,
-        daily_loss_limit_pct: Number(cfgDailyLoss) || 1.5,
+        total_capital_inr: Number.isFinite(Number(cfgBalance)) ? Number(cfgBalance) : 100000,
+        active_capital_pct: 50,
+        per_trade_amount_inr: Number(cfgPerTrade) || Math.round(((Number(cfgBalance) || 100000) * 0.5) * 0.10),
+        risk_per_trade_pct: Number(cfgRiskPct) || 2.0,
+        target_rr_ratio: Number(cfgTargetRR) || 3.0,
+        max_daily_trades: Number(cfgMaxDaily) || 3,
+        enable_afternoon_window: cfgAfternoon,
+        max_open_positions: Number(cfgMaxPos) || 3,
+        daily_loss_limit_pct: Number(cfgDailyLoss) || 4.0,
         intraday_leverage: Number(cfgLeverage) || 1,
         enable_engine_1_orb: cfgE1,
         enable_engine_2a_vcp: cfgE2a,
@@ -652,6 +668,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                     { id: 'scanner', icon: '📡', label: 'Live Scanner Telemetry', sub: `${scanStats.watched}/${scanStats.universe} NSE Stocks • Rules` },
                     { id: 'portfolio', icon: '💼', label: 'Paper Portfolio & P&L', sub: 'Balance, Open Trades & Ledger' },
                     { id: 'chart', icon: '📊', label: 'Live Chart & 5-Level Depth', sub: 'Candlesticks + Order Book' },
+                    { id: 'lab', icon: '🧪', label: 'Strategy Lab', sub: '3-Engine & CSV Backtest' },
                     { id: 'news', icon: '📰', label: 'News, AI & Journal', sub: 'Gemini Shield + Morning Brief' },
                     {
                       id: 'system',
@@ -1365,7 +1382,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-4">
                 <div>
-                  <label className="text-[11px] font-semibold text-slate-400">Starting Balance (₹)</label>
+                  <label className="text-[11px] font-semibold text-slate-400">Total Capital (₹) — 50/50 Split</label>
                   <input
                     type="number"
                     value={cfgBalance}
@@ -1373,6 +1390,48 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                     className="mt-1 w-full px-3 py-2 rounded-xl border text-white font-mono text-sm"
                     style={{ backgroundColor: '#0A0E17', borderColor: '#24324A' }}
                   />
+                  <div className="text-[10px] text-cyan-300 mt-1">
+                    Active: {fmtINR((Number(cfgBalance) || 0) * 0.5)} • Backup Vault: {fmtINR((Number(cfgBalance) || 0) * 0.5)}
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-400">Risk / Trade (%)</label>
+                  <input
+                    type="number"
+                    step="0.25"
+                    value={cfgRiskPct}
+                    onChange={(e) => setCfgRiskPct(e.target.value)}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border text-white font-mono text-sm"
+                    style={{ backgroundColor: '#0A0E17', borderColor: '#24324A' }}
+                  />
+                  <div className="text-[10px] text-slate-400 mt-1">
+                    Max Risk: {fmtINR(((Number(cfgBalance) || 0) * 0.5) * ((Number(cfgRiskPct) || 2) / 100))}
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-400">Target R:R (1:X)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={cfgTargetRR}
+                    onChange={(e) => setCfgTargetRR(e.target.value)}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border text-white font-mono text-sm"
+                    style={{ backgroundColor: '#0A0E17', borderColor: '#24324A' }}
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-400">Max Daily Trades</label>
+                  <input
+                    type="number"
+                    value={cfgMaxDaily}
+                    onChange={(e) => setCfgMaxDaily(e.target.value)}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border text-white font-mono text-sm"
+                    style={{ backgroundColor: '#0A0E17', borderColor: '#24324A' }}
+                  />
+                  <label className="flex items-center gap-1.5 text-[10px] text-slate-300 mt-1 cursor-pointer">
+                    <input type="checkbox" checked={cfgAfternoon} onChange={(e) => setCfgAfternoon(e.target.checked)} />
+                    Afternoon Window (13:15–14:30)
+                  </label>
                 </div>
                 <div>
                   <label className="text-[11px] font-semibold text-slate-400">Per-Trade Amount (₹)</label>
@@ -1780,6 +1839,143 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
           </div>
         )}
 
+        {/* ================= SECTION 5B: STRATEGY LAB (3-ENGINE & CSV BACKTEST) ================= */}
+        {section === 'lab' && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl border" style={{ backgroundColor: '#0F1420', borderColor: '#1E293B' }}>
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div>
+                  <h2 className="text-base font-extrabold text-white">Strategy Lab & Backtester</h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Test 3-Engine rules (ORB / VCP / Wilder RSI-2) on 500-bar history or upload your own OHLCV CSV.
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-400 mb-1">NSE Symbol</label>
+                  <input
+                    value={labSymbol}
+                    onChange={(e) => setLabSymbol(e.target.value.toUpperCase())}
+                    className="w-full px-3 py-2 rounded-xl border text-xs font-bold text-white"
+                    style={{ backgroundColor: '#0A0E17', borderColor: '#1E293B' }}
+                    placeholder="RELIANCE"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-400 mb-1">Strategy / Engine</label>
+                  <select
+                    value={labStrategy}
+                    onChange={(e) => setLabStrategy(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border text-xs font-bold text-white"
+                    style={{ backgroundColor: '#0A0E17', borderColor: '#1E293B' }}
+                  >
+                    <option value="ENGINE_1_ORB">Engine 1 — Morning ORB + Session VWAP (15m)</option>
+                    <option value="ENGINE_2A_VCP">Engine 2A — Minervini VCP (1D)</option>
+                    <option value="ENGINE_2B_RSI2">Engine 2B — Connors Wilder RSI-2 (1D)</option>
+                    <option value="BREAKOUT_RETEST">Legacy — Breakout Retest</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-400 mb-1">Optional CSV Upload (OHLCV)</label>
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        const text = await f.text();
+                        setLabCsvText(text);
+                        notify(`Loaded CSV (${text.split('\n').length} lines)`);
+                      }
+                    }}
+                    className="w-full text-[11px] text-slate-300 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-slate-800 file:text-cyan-300"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-center gap-2 flex-wrap">
+                <button
+                  disabled={labRunning}
+                  onClick={async () => {
+                    setLabRunning(true);
+                    try {
+                      const tf = labStrategy === 'ENGINE_1_ORB' ? '15m' : '1d';
+                      const r = labCsvText.trim()
+                        ? await apiPost<any>('/api/v1/backtest/csv', {
+                            symbol: labSymbol || 'RELIANCE',
+                            timeframe: tf,
+                            strategy_code: labStrategy,
+                            csv_text: labCsvText,
+                          })
+                        : await apiPost<any>('/api/v1/backtest/run', {
+                            symbol: labSymbol || 'RELIANCE',
+                            timeframe: tf,
+                            strategy_code: labStrategy,
+                          });
+                      setLabResult(r?.backtest || null);
+                    } catch (ex) {
+                      notify(errMsg(ex, 'Backtest failed'));
+                    } finally {
+                      setLabRunning(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl text-xs font-extrabold text-slate-950"
+                  style={{ backgroundColor: '#00E676' }}
+                >
+                  {labRunning ? 'Running Backtest...' : labCsvText.trim() ? 'Run CSV Backtest' : 'Run 500-Bar Backtest'}
+                </button>
+                {labCsvText.trim() && (
+                  <button
+                    onClick={() => setLabCsvText('')}
+                    className="px-3 py-2 rounded-xl border text-xs font-bold text-slate-300"
+                    style={{ borderColor: '#1E293B' }}
+                  >
+                    Clear CSV
+                  </button>
+                )}
+              </div>
+
+              {labResult && (
+                <div className="mt-4 space-y-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="p-3 rounded-xl border" style={{ backgroundColor: '#0A0E17', borderColor: '#1B2436' }}>
+                      <div className="text-[11px] text-slate-400">In-Sample Win% / PF</div>
+                      <div className="text-sm font-extrabold text-white mt-0.5">
+                        {fmtNum(labResult.in_sample_metrics?.win_rate_pct, 1)}% • PF {fmtNum(labResult.in_sample_metrics?.profit_factor, 2)}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl border" style={{ backgroundColor: '#0A0E17', borderColor: '#1B2436' }}>
+                      <div className="text-[11px] text-slate-400">Out-of-Sample Win% / PF</div>
+                      <div className="text-sm font-extrabold text-cyan-300 mt-0.5">
+                        {fmtNum(labResult.out_of_sample_metrics?.win_rate_pct, 1)}% • PF {fmtNum(labResult.out_of_sample_metrics?.profit_factor, 2)}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl border" style={{ backgroundColor: '#0A0E17', borderColor: '#1B2436' }}>
+                      <div className="text-[11px] text-slate-400">Max Drawdown</div>
+                      <div className="text-sm font-extrabold text-rose-400 mt-0.5">
+                        {fmtNum(labResult.max_drawdown_pct, 2)}%
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl border" style={{ backgroundColor: '#0A0E17', borderColor: '#1B2436' }}>
+                      <div className="text-[11px] text-slate-400">Total Trades</div>
+                      <div className="text-sm font-extrabold text-white mt-0.5">
+                        {labResult.trades?.length ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                  {Array.isArray(labResult.warnings) && labResult.warnings.length > 0 && (
+                    <div className="p-2.5 rounded-xl border text-[11px] text-amber-300" style={{ backgroundColor: 'rgba(245,158,11,0.08)', borderColor: 'rgba(245,158,11,0.25)' }}>
+                      {labResult.warnings.join(' • ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* ================= SECTION 6: SYSTEM & APIS (OFF FRONT SCREEN) ================= */}
         {section === 'system' && (
           <div className="space-y-4">
@@ -1802,6 +1998,34 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                   Test Telegram Alert
                 </button>
               </div>
+
+              {autoStatus?.data_health && (
+                <div
+                  className="mt-4 p-3 rounded-xl border"
+                  style={{
+                    backgroundColor: '#0A0E17',
+                    borderColor: autoStatus.data_health.healthy ? '#1B2436' : 'rgba(255,59,92,0.45)',
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-white">Live Data Health Monitor</span>
+                    <span
+                      className="text-[11px] font-bold px-2 py-0.5 rounded"
+                      style={{
+                        backgroundColor: autoStatus.data_health.healthy ? 'rgba(0,230,118,0.14)' : 'rgba(255,59,92,0.14)',
+                        color: autoStatus.data_health.healthy ? '#00E676' : '#FF3B5C',
+                      }}
+                    >
+                      {autoStatus.data_health.healthy ? 'HEALTHY' : 'MISSING LTP'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-1">
+                    {autoStatus.data_health.missing_ltp_symbols?.length
+                      ? `Missing LTPs: ${autoStatus.data_health.missing_ltp_symbols.join(', ')}`
+                      : 'All open positions receiving live LTP ticks.'}
+                  </div>
+                </div>
+              )}
 
               <div className="mt-4 space-y-2">
                 {apiChecks.map((a) => (
