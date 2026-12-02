@@ -478,9 +478,83 @@ class BacktestRunRequest(BaseModel):
 
 @router.post("/backtest/run")
 async def api_run_backtest(payload: BacktestRunRequest, request: Request):
-    candles = _load_domain_candles(payload.symbol.upper(), payload.timeframe, bars=45, provider=request.app.state.market_provider)
-    result = run_bar_by_bar_backtest(candles, payload.strategy_code.upper())
+    sc = payload.strategy_code.upper()
+    tf = payload.timeframe or ("1d" if sc in ("ENGINE_2A_VCP", "ENGINE_2B_RSI2") else "15m")
+    candles = _load_domain_candles(payload.symbol.upper(), tf, bars=500, provider=request.app.state.market_provider)
+    try:
+        result = run_bar_by_bar_backtest(candles, sc)
+    except KeyError as exc:
+        raise TradeIQException("VALIDATION_ERROR", str(exc), status_code=422)
     return {"backtest": _ser(asdict(result))}
+
+
+class CsvBacktestRequest(BaseModel):
+    symbol: str = "RELIANCE"
+    timeframe: str = "1d"
+    strategy_code: str = "ENGINE_2A_VCP"
+    trading_mode: Optional[str] = None
+    csv_text: str
+
+
+@router.post("/backtest/csv")
+async def api_run_csv_backtest(
+    payload: CsvBacktestRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    import csv
+    import io
+    lines = [ln for ln in (payload.csv_text or "").splitlines() if ln.strip()]
+    if len(lines) < 30:
+        raise TradeIQException("VALIDATION_ERROR", "CSV must contain at least 30 OHLCV rows", status_code=422)
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    if not reader.fieldnames:
+        raise TradeIQException("VALIDATION_ERROR", "CSV header row missing", status_code=422)
+    fmap = {f.strip().lower(): f for f in reader.fieldnames}
+    ts_col = fmap.get("timestamp") or fmap.get("date") or fmap.get("datetime") or fmap.get("ts")
+    o_col, h_col, l_col, c_col = fmap.get("open"), fmap.get("high"), fmap.get("low"), fmap.get("close")
+    v_col = fmap.get("volume") or fmap.get("vol")
+    if not all((ts_col, o_col, h_col, l_col, c_col)):
+        raise TradeIQException("VALIDATION_ERROR", "CSV requires timestamp/date, open, high, low, close columns", status_code=422)
+    candles: List[DomainCandle] = []
+    sym = payload.symbol.strip().upper()
+    tf = payload.timeframe.strip()
+    for row in reader:
+        try:
+            raw_ts = str(row[ts_col]).strip()
+            dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            candles.append(
+                DomainCandle(
+                    symbol=sym,
+                    timeframe=tf,
+                    ts_ist=dt,
+                    open=Decimal(str(row[o_col]).strip()),
+                    high=Decimal(str(row[h_col]).strip()),
+                    low=Decimal(str(row[l_col]).strip()),
+                    close=Decimal(str(row[c_col]).strip()),
+                    volume=max(0, int(float(str(row[v_col]).strip()))) if v_col and row.get(v_col) else 100000,
+                    is_closed=True,
+                    source="CSV_UPLOAD",
+                    freshness="HISTORICAL",
+                    quality_status="VALID",
+                    adjustment_status="ADJUSTED",
+                )
+            )
+        except Exception:
+            continue
+    if len(candles) < 30:
+        raise TradeIQException("VALIDATION_ERROR", "Parsed fewer than 30 valid OHLCV rows from CSV", status_code=422)
+    candles.sort(key=lambda c: c.ts_ist)
+    try:
+        result = run_bar_by_bar_backtest(
+            candles,
+            strategy_code=payload.strategy_code.upper(),
+            trading_mode=payload.trading_mode,
+        )
+    except KeyError as exc:
+        raise TradeIQException("VALIDATION_ERROR", str(exc), status_code=422)
+    return {"backtest": _ser(asdict(result)), "parsed_bars": len(candles)}
 
 
 @router.get("/news")
@@ -801,7 +875,13 @@ def _collect_live_ltps(request: Request, symbols: List[str]) -> Dict[str, Decima
 
 class AutoTraderConfigUpdate(BaseModel):
     enabled: Optional[bool] = None
+    total_capital_inr: Optional[float] = None
+    active_capital_pct: Optional[float] = None
     starting_balance_inr: Optional[float] = None
+    risk_per_trade_pct: Optional[float] = None
+    target_rr_ratio: Optional[float] = None
+    max_daily_trades: Optional[int] = None
+    enable_afternoon_window: Optional[bool] = None
     per_trade_amount_inr: Optional[float] = None
     max_open_positions: Optional[int] = None
     daily_loss_limit_pct: Optional[float] = None
@@ -956,6 +1036,7 @@ async def api_auto_trader_status(
         "watched_symbols": watched_syms,
         "total_universe_count": len(all_active),
         "scheduler_active": bool(getattr(request.app.state, "_scheduler_task", None)),
+        "data_health": getattr(at, "data_health", {"healthy": True, "missing_ltp_symbols": [], "stale_symbols": []}),
         "scan_stats": getattr(at, "last_scan_stats", {
             "scanned_symbols": len(watched_syms),
             "evaluated_count": len(at.last_signals),
@@ -1022,8 +1103,8 @@ def _execute_three_engine_cycle(
                     declines += 1
         except Exception:
             pass
-        c15_map[sym] = _load_domain_candles(sym, "15m", 30, provider)
-        c1d_map[sym] = _load_domain_candles(sym, "1d", 60, provider)
+        c15_map[sym] = _load_domain_candles(sym, "15m", 60, provider)
+        c1d_map[sym] = _load_domain_candles(sym, "1d", 250, provider)
         if hasattr(provider, "get_market_depth"):
             try:
                 d = provider.get_market_depth(sym)
