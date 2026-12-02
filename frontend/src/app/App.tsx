@@ -504,7 +504,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
 
   const sectionLabelMap: Record<SectionId, string> = {
     desk: 'Trading Desk • Paper Mode',
-    scanner: 'Live Scanner Telemetry',
+    lab: 'Strategy Lab', scanner: 'Live Scanner Telemetry',
     portfolio: 'Paper Portfolio & P&L',
     chart: 'Live Chart & 5-Level Depth',
     news: 'News, AI & Journal',
